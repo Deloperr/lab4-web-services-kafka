@@ -1,4 +1,5 @@
 import java.io.File;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.net.URI;
@@ -124,7 +125,7 @@ class Lab4 {
         List<String> command = new ArrayList<>(List.of(
                 JAVA.toString(), "-Dmaven.home=" + maven, "-Dclassworlds.conf=" + maven.resolve("bin/m2.conf"),
                 "-Dmaven.multiModuleProjectDirectory=" + Path.of(project).toAbsolutePath(), "-cp",
-                maven.resolve("boot/*").toString(), "org.codehaus.plexus.classworlds.launcher.Launcher",
+                jarClasspath(maven.resolve("boot")), "org.codehaus.plexus.classworlds.launcher.Launcher",
                 "-f", project + "/pom.xml", "--batch-mode", "--no-transfer-progress"));
         command.addAll(List.of(goals));
         run(command.toArray(String[]::new));
@@ -210,7 +211,14 @@ class Lab4 {
 
     private static void kafkaJava(Path kafka, boolean server, String mainClass, String... args) throws Exception {
         Path logging = Path.of("Kafka/log4j2.xml").toAbsolutePath();
-        Path libraries = kafka.resolve("libs");
+        List<String> command = new ArrayList<>(List.of(JAVA.toString(), "-Xmx384m",
+                "-Dlog4j2.configurationFile=" + logging, "-Dlab4.kafka.log.level=" + (server ? "info" : "warn"),
+                "-cp", jarClasspath(kafka.resolve("libs")), mainClass));
+        command.addAll(List.of(args));
+        run(command.toArray(String[]::new));
+    }
+
+    private static String jarClasspath(Path libraries) throws IOException {
         String classpath;
         try (var files = Files.list(libraries)) {
             classpath = files.filter(Files::isRegularFile)
@@ -219,12 +227,8 @@ class Lab4 {
                     .map(Path::toString)
                     .collect(Collectors.joining(File.pathSeparator));
         }
-        if (classpath.isEmpty()) throw new IllegalStateException("No Kafka JARs found in " + libraries);
-        List<String> command = new ArrayList<>(List.of(JAVA.toString(), "-Xmx384m",
-                "-Dlog4j2.configurationFile=" + logging, "-Dlab4.kafka.log.level=" + (server ? "info" : "warn"),
-                "-cp", classpath, mainClass));
-        command.addAll(List.of(args));
-        run(command.toArray(String[]::new));
+        if (classpath.isEmpty()) throw new IOException("No JARs found in " + libraries);
+        return classpath;
     }
 
     private static Path install(String url, String folder) throws Exception {
