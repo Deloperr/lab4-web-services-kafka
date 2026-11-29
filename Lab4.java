@@ -16,6 +16,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
+import java.util.stream.Collectors;
 
 class Lab4 {
     private static final Path WORK = Path.of(".lab4").toAbsolutePath();
@@ -209,9 +210,19 @@ class Lab4 {
 
     private static void kafkaJava(Path kafka, boolean server, String mainClass, String... args) throws Exception {
         Path logging = Path.of("Kafka/log4j2.xml").toAbsolutePath();
+        Path libraries = kafka.resolve("libs");
+        String classpath;
+        try (var files = Files.list(libraries)) {
+            classpath = files.filter(Files::isRegularFile)
+                    .filter(file -> file.getFileName().toString().endsWith(".jar"))
+                    .sorted()
+                    .map(Path::toString)
+                    .collect(Collectors.joining(File.pathSeparator));
+        }
+        if (classpath.isEmpty()) throw new IllegalStateException("No Kafka JARs found in " + libraries);
         List<String> command = new ArrayList<>(List.of(JAVA.toString(), "-Xmx384m",
-                "-Dlog4j2.configurationFile=" + logging.toUri(), "-Dlab4.kafka.log.level=" + (server ? "info" : "warn"),
-                "-cp", kafka.resolve("libs/*").toString(), mainClass));
+                "-Dlog4j2.configurationFile=" + logging, "-Dlab4.kafka.log.level=" + (server ? "info" : "warn"),
+                "-cp", classpath, mainClass));
         command.addAll(List.of(args));
         run(command.toArray(String[]::new));
     }

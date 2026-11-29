@@ -95,6 +95,10 @@ public class ChatAnnotation {
             broadcast("2.86");
         } else if (command.equalsIgnoreCase("eu")) {
             broadcast("3.26");
+        } else if (command.equalsIgnoreCase("translate")) {
+            broadcast("Введите translate и слово или фразу, например: translate доброе утро.");
+        } else if (command.regionMatches(true, 0, "translate ", 0, "translate ".length())) {
+            translate(command.substring("translate ".length()).strip());
         } else if (command.startsWith("=") || command.matches("[0-9.+*/\\s-]+")) {
             calculate(command.startsWith("=") ? command.substring(1).trim() : command);
         } else {
@@ -108,11 +112,8 @@ public class ChatAnnotation {
             return;
         }
 
-        String port = System.getProperty("lab4.http.port", "8079");
         String encoded = URLEncoder.encode(expression, StandardCharsets.UTF_8);
-        HttpRequest request = HttpRequest.newBuilder(
-                URI.create("http://127.0.0.1:" + port + "/TimeService/api/calculate?expression=" + encoded))
-                .timeout(Duration.ofSeconds(3)).GET().build();
+        HttpRequest request = serviceRequest("/calculate?expression=" + encoded);
         try {
             HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
@@ -131,6 +132,35 @@ public class ChatAnnotation {
             Thread.currentThread().interrupt();
             log.warn("Calculator request interrupted", ex);
         }
+    }
+
+    private void translate(String text) {
+        if (text.length() > 512) {
+            broadcast("Ошибка: текст слишком длинный.");
+            return;
+        }
+        String encoded = URLEncoder.encode(text, StandardCharsets.UTF_8);
+        HttpRequest request = serviceRequest("/translate?text=" + encoded);
+        try {
+            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            switch (response.statusCode()) {
+                case 200 -> broadcast(nickname + ": " + text + " → " + response.body());
+                case 400, 404 -> broadcast(response.body());
+                default -> broadcast("Ошибка REST-сервиса: HTTP " + response.statusCode());
+            }
+        } catch (IOException ex) {
+            log.warn("Translation request failed", ex);
+            broadcast("Ошибка: REST-сервис недоступен.");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            log.warn("Translation request interrupted", ex);
+        }
+    }
+
+    private HttpRequest serviceRequest(String path) {
+        String port = System.getProperty("lab4.http.port", "8079");
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/TimeService/api" + path))
+                .timeout(Duration.ofSeconds(3)).GET().build();
     }
 
     @OnError
