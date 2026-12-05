@@ -38,18 +38,38 @@ class Lab4 {
             }
             web(args.length == portArgument ? 8079 : Integer.parseInt(args[portArgument]), lan);
         } else if (args.length >= 2 && args[0].equals("broker")) {
-            if (args.length == 2) {
-                broker(Integer.parseInt(args[1]), new String[] {LOOPBACK, LOOPBACK, LOOPBACK}, false);
-            } else if (args.length == 4 && args[2].equals("--lan")) {
-                broker(Integer.parseInt(args[1]), lanHosts(args[3]), true);
-            } else {
-                throw new IllegalArgumentException("java Lab4.java broker ID [--lan HOST or HOST1,HOST2,HOST3]");
+            try {
+                int node = Integer.parseInt(args[1]);
+                if (args.length == 2) {
+                    broker(node, new String[] {LOOPBACK, LOOPBACK, LOOPBACK}, false);
+                } else if (args.length == 3 && args[2].equals("--cluster")) {
+                    broker(node, clusterHosts(), true);
+                } else if (args.length == 4 && args[2].equals("--lan")) {
+                    broker(node, lanHosts(args[3]), true);
+                } else {
+                    throw new IllegalArgumentException("Usage: java Lab4.java broker ID [--cluster | --lan HOSTS]");
+                }
+            } catch (IllegalArgumentException | IOException | IllegalStateException error) {
+                System.err.println("Broker " + args[1] + ": " + error.getMessage());
+                System.exit(1);
             }
         } else if (args.length >= 2 && args[0].equals("kafka")) {
             kafkaTool(args[1], Arrays.copyOfRange(args, 2, args.length));
         } else {
             throw new IllegalArgumentException("java Lab4.java [web [--lan] [PORT] | broker 1..3 | kafka TOOL ARGS...]");
         }
+    }
+
+    private static String[] clusterHosts() throws IOException {
+        Path config = Path.of("kafka-lan.txt");
+        if (!Files.isRegularFile(config)) {
+            throw new IOException("Create kafka-lan.txt next to Lab4.java with one line: HOST1,HOST2,HOST3");
+        }
+        String addresses = Files.readString(config).replaceFirst("^\uFEFF", "").strip();
+        if (addresses.split(",", -1).length != 3) {
+            throw new IllegalArgumentException("kafka-lan.txt must contain three addresses in broker order: HOST1,HOST2,HOST3");
+        }
+        return lanHosts(addresses);
     }
 
     private static String[] lanHosts(String addresses) {
@@ -154,7 +174,14 @@ class Lab4 {
             InetAddress address = InetAddress.getByName(host);
             if (address.isAnyLocalAddress() || address.isLoopbackAddress()
                     || NetworkInterface.getByInetAddress(address) == null) {
-                throw new IllegalArgumentException("Broker " + node + " must run on the computer with address " + host);
+                String localAddresses = NetworkInterface.networkInterfaces()
+                        .flatMap(NetworkInterface::inetAddresses)
+                        .filter(ip -> ip instanceof java.net.Inet4Address && !ip.isLoopbackAddress())
+                        .map(InetAddress::getHostAddress)
+                        .collect(Collectors.joining(", "));
+                throw new IllegalArgumentException("Expected " + host + " on this computer, found IPv4: "
+                        + (localAddresses.isEmpty() ? "none" : localAddresses)
+                        + ". Check the shared address list and broker number.");
             }
         }
         Path kafka = kafkaHome();
@@ -166,6 +193,10 @@ class Lab4 {
         StringJoiner voters = new StringJoiner(",");
         for (int id = 1; id <= hosts.length; id++) {
             voters.add(id + "@" + hosts[id - 1] + ":" + (brokerPort(id, lan) + 1));
+        }
+        if (lan) {
+            System.out.printf("Broker %d: %s:%d, controller %s:%d%n", node, host, port, host, port + 1);
+            System.out.println("KRaft voters: " + voters);
         }
         java.util.Properties settings = new java.util.Properties();
         settings.putAll(Map.ofEntries(
@@ -201,7 +232,14 @@ class Lab4 {
             case "groups" -> "org.apache.kafka.tools.consumer.group.ConsumerGroupCommand";
             default -> throw new IllegalArgumentException("Expected topics, producer, consumer or groups");
         };
-        if (args.length >= 2 && args[0].equals("--lan")) {
+        if (args.length >= 1 && args[0].equals("--seed")) {
+            if (args.length < 2 || args[1].contains(",")) {
+                throw new IllegalArgumentException("Specify just the host of broker 1 after --seed");
+            }
+            String host = lanHosts(args[1])[0];
+            args[0] = "--bootstrap-server";
+            args[1] = host + ":" + brokerPort(1, true);
+        } else if (args.length >= 2 && args[0].equals("--lan")) {
             String[] hosts = lanHosts(args[1]);
             StringJoiner bootstrap = new StringJoiner(",");
             for (int id = 1; id <= hosts.length; id++) {
