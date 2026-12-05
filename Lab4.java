@@ -1,7 +1,10 @@
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -41,22 +44,26 @@ class Lab4 {
             try {
                 int node = Integer.parseInt(args[1]);
                 if (args.length == 2) {
-                    broker(node, new String[] {LOOPBACK, LOOPBACK, LOOPBACK}, false);
+                    broker(node, new String[] {LOOPBACK, LOOPBACK, LOOPBACK}, false, false);
                 } else if (args.length == 3 && args[2].equals("--cluster")) {
-                    broker(node, clusterHosts(), true);
+                    broker(node, clusterHosts(), true, false);
+                } else if (args.length == 3 && args[2].equals("--gateway")) {
+                    broker(node, clusterHosts(), true, true);
                 } else if (args.length == 4 && args[2].equals("--lan")) {
-                    broker(node, lanHosts(args[3]), true);
+                    broker(node, lanHosts(args[3]), true, false);
                 } else {
-                    throw new IllegalArgumentException("Usage: java Lab4.java broker ID [--cluster | --lan HOSTS]");
+                    throw new IllegalArgumentException("Usage: java Lab4.java broker ID [--cluster | --gateway | --lan HOSTS]");
                 }
             } catch (IllegalArgumentException | IOException | IllegalStateException error) {
                 System.err.println("Broker " + args[1] + ": " + error.getMessage());
                 System.exit(1);
             }
+        } else if (args.length == 1 && args[0].equals("gateway")) {
+            gateway(clusterHosts());
         } else if (args.length >= 2 && args[0].equals("kafka")) {
             kafkaTool(args[1], Arrays.copyOfRange(args, 2, args.length));
         } else {
-            throw new IllegalArgumentException("java Lab4.java [web [--lan] [PORT] | broker 1..3 | kafka TOOL ARGS...]");
+            throw new IllegalArgumentException("java Lab4.java [web [--lan] [PORT] | broker 1..3 | gateway | kafka TOOL ARGS...]");
         }
     }
 
@@ -91,6 +98,64 @@ class Lab4 {
 
     private static int brokerPort(int node, boolean lan) {
         return (lan ? 19092 : 9092) + (node - 1) * 100;
+    }
+
+    private static int gatewayBackendPort(int node) {
+        return brokerPort(node, true) + (node == 1 ? 0 : 1000);
+    }
+
+    private static void gateway(String[] hosts) throws IOException {
+        try (var broker2 = new ServerSocket(); var broker3 = new ServerSocket()) {
+            broker2.bind(new InetSocketAddress(hosts[0], brokerPort(2, true)));
+            broker3.bind(new InetSocketAddress(hosts[0], brokerPort(3, true)));
+            System.out.printf("Gateway on %s: %d → broker 2, %d → broker 3%n",
+                    hosts[0], brokerPort(2, true), brokerPort(3, true));
+            Thread.startVirtualThread(() -> forwardConnections(broker3, hosts[2], gatewayBackendPort(3)));
+            forwardConnections(broker2, hosts[1], gatewayBackendPort(2));
+        }
+    }
+
+    private static void forwardConnections(ServerSocket listener, String host, int port) {
+        while (!listener.isClosed()) {
+            try {
+                Socket client = listener.accept();
+                Thread.startVirtualThread(() -> forwardConnection(client, host, port));
+            } catch (IOException error) {
+                if (!listener.isClosed()) throw new java.io.UncheckedIOException(error);
+            }
+        }
+    }
+
+    private static void forwardConnection(Socket client, String host, int port) {
+        try (client; var broker = new Socket()) {
+            broker.connect(new InetSocketAddress(host, port), 3000);
+            Thread outbound = Thread.startVirtualThread(() -> forwardBytes(client, broker));
+            forwardBytes(broker, client);
+            outbound.join();
+        } catch (IOException ignored) {
+            // Kafka clients can retry if the target broker is offline.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void forwardBytes(Socket from, Socket to) {
+        try {
+            from.getInputStream().transferTo(to.getOutputStream());
+            to.shutdownOutput();
+        } catch (IOException ignored) {
+            // Close both ends so the other copy stops as well.
+            closeSocket(from);
+            closeSocket(to);
+        }
+    }
+
+    private static void closeSocket(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // The peer may have already closed.
+        }
     }
 
     private static void web(int port, boolean lan) throws Exception {
@@ -167,7 +232,7 @@ class Lab4 {
         return kafka;
     }
 
-    private static void broker(int node, String[] hosts, boolean lan) throws Exception {
+    private static void broker(int node, String[] hosts, boolean lan, boolean gateway) throws Exception {
         if (node < 1 || node > 3) throw new IllegalArgumentException("Broker number must be 1..3");
         String host = hosts[node - 1];
         if (lan) {
@@ -195,7 +260,8 @@ class Lab4 {
             voters.add(id + "@" + hosts[id - 1] + ":" + (brokerPort(id, lan) + 1));
         }
         if (lan) {
-            System.out.printf("Broker %d: %s:%d, controller %s:%d%n", node, host, port, host, port + 1);
+            System.out.printf("Broker %d: %s:%d, controller %s:%d%n",
+                    node, host, gateway ? gatewayBackendPort(node) : port, host, port + 1);
             System.out.println("KRaft voters: " + voters);
         }
         java.util.Properties settings = new java.util.Properties();
@@ -212,6 +278,18 @@ class Lab4 {
                 Map.entry("offsets.topic.replication.factor", "3"), Map.entry("offsets.topic.num.partitions", "3"),
                 Map.entry("transaction.state.log.replication.factor", "3"),
                 Map.entry("transaction.state.log.min.isr", "2"), Map.entry("auto.create.topics.enable", "false")));
+        if (gateway) {
+            int internalPort = port + 2000;
+            settings.setProperty("listeners", "PLAINTEXT://" + host + ":" + gatewayBackendPort(node)
+                    + ",INTERNAL://" + host + ":" + internalPort + ",CONTROLLER://" + host + ":" + (port + 1));
+            settings.setProperty("advertised.listeners", "PLAINTEXT://" + hosts[0] + ":" + port
+                    + ",INTERNAL://" + host + ":" + internalPort);
+            settings.setProperty("inter.broker.listener.name", "INTERNAL");
+            settings.setProperty("listener.security.protocol.map",
+                    "PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT");
+            System.out.printf("Gateway client address: %s:%d, inter-broker address: %s:%d%n",
+                    hosts[0], port, host, internalPort);
+        }
         if (File.separatorChar == '\\') {
             // Kafka 4.1.2 can stop on Windows when the log cleaner cannot rename an open index.
             settings.setProperty("log.cleaner.enable", "false");
@@ -232,7 +310,14 @@ class Lab4 {
             case "groups" -> "org.apache.kafka.tools.consumer.group.ConsumerGroupCommand";
             default -> throw new IllegalArgumentException("Expected topics, producer, consumer or groups");
         };
-        if (args.length >= 1 && args[0].equals("--seed")) {
+        if (args.length >= 1 && args[0].equals("--gateway")) {
+            if (args.length < 2 || args[1].contains(",")) {
+                throw new IllegalArgumentException("Specify just the gateway host after --gateway");
+            }
+            String host = lanHosts(args[1])[0];
+            args[0] = "--bootstrap-server";
+            args[1] = host + ":19092," + host + ":19192," + host + ":19292";
+        } else if (args.length >= 1 && args[0].equals("--seed")) {
             if (args.length < 2 || args[1].contains(",")) {
                 throw new IllegalArgumentException("Specify just the host of broker 1 after --seed");
             }
