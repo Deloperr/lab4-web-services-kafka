@@ -181,6 +181,10 @@ class Lab4 {
                 Map.entry("offsets.topic.replication.factor", "3"), Map.entry("offsets.topic.num.partitions", "3"),
                 Map.entry("transaction.state.log.replication.factor", "3"),
                 Map.entry("transaction.state.log.min.isr", "2"), Map.entry("auto.create.topics.enable", "false")));
+        if (File.separatorChar == '\\') {
+            // Kafka 4.1.2 can stop on Windows when the log cleaner cannot rename an open index.
+            settings.setProperty("log.cleaner.enable", "false");
+        }
         try (var out = Files.newOutputStream(config)) { settings.store(out, null); }
 
         if (!Files.exists(data.resolve("meta.properties"))) {
